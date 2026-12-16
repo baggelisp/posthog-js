@@ -1,6 +1,14 @@
 import { AsyncLocalStorage } from 'node:async_hooks'
 import { inertSpan, isFunction, isNull, type Span, type StartSpanOptions } from '@posthog/core'
-import { FeatureFlagEvaluations, type IPostHog } from 'posthog-node'
+import { FeatureFlagEvaluations, type PostHog, type PostHogOptions, type IPostHog } from 'posthog-node'
+import { getOrCreateNodeClient } from './clientCache.node.js'
+import { resolveProjectToken, resolveHostOrDefault } from '../shared/config.js'
+
+export interface ResolvedPostHogRequest {
+    client: PostHog
+    contextData?: Parameters<IPostHog['withContext']>[0]
+    optedOut?: boolean
+}
 
 const SYNC_SINGLETON_MUTATORS = new Set<string | symbol>(['overrideFeatureFlags', 'debug', 'setPersistedProperty'])
 
@@ -356,4 +364,16 @@ export function withRequestContext(client: IPostHog, contextData: Parameters<IPo
             return value
         },
     }) as IPostHog
+}
+
+export async function getConfiguredPostHogClient(
+    projectToken?: string,
+    options?: Partial<PostHogOptions>
+): Promise<{ client: PostHog; resolvedProjectToken?: string }> {
+    const resolvedProjectToken = resolveProjectToken(projectToken)
+    const host = resolveHostOrDefault(options?.host)
+    const resolvedOptions = { ...options, host }
+    const client = await getOrCreateNodeClient(resolvedProjectToken ?? '', resolvedOptions)
+
+    return { client, resolvedProjectToken }
 }

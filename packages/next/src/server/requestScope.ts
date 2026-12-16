@@ -1,10 +1,13 @@
-import type { PostHog, PostHogOptions, IPostHog } from 'posthog-node'
+import type { PostHogOptions, IPostHog } from 'posthog-node'
 import { cookies, headers } from 'next/headers.js'
-import { getOrCreateNodeClient } from './clientCache.node.js'
-import { createOptedOutPostHogProxy, withRequestContext } from './getPostHog.js'
+import {
+    createOptedOutPostHogProxy,
+    getConfiguredPostHogClient,
+    withRequestContext,
+    type ResolvedPostHogRequest,
+} from './getPostHog.js'
 import { awaitRequestIO } from './requestIO.js'
 import { readPostHogCookie, isOptedOut, type ConsentConfig } from '../shared/cookie.js'
-import { resolveProjectToken, resolveHostOrDefault } from '../shared/config.js'
 import { readTracingHeaders, buildContextData } from '../shared/tracing-headers.js'
 import { resolveServerDistinctId, type PostHogDistinctIdResolver } from '../shared/identity.js'
 
@@ -40,24 +43,12 @@ function resolveServerDistinctIdOncePerRequest(
     return result
 }
 
-export async function getConfiguredPostHogClient(
-    projectToken?: string,
-    options?: Partial<PostHogOptions>
-): Promise<{ client: PostHog; resolvedProjectToken?: string }> {
-    const resolvedProjectToken = resolveProjectToken(projectToken)
-    const host = resolveHostOrDefault(options?.host)
-    const resolvedOptions = { ...options, host }
-    const client = await getOrCreateNodeClient(resolvedProjectToken ?? '', resolvedOptions)
-
-    return { client, resolvedProjectToken }
-}
-
 export async function resolvePostHogRequest(
     projectToken?: string,
     options?: Partial<PostHogOptions>,
     getDistinctId?: PostHogDistinctIdResolver,
     consent?: ConsentConfig
-): Promise<{ client: PostHog; contextData?: Parameters<IPostHog['withContext']>[0]; optedOut?: boolean }> {
+): Promise<ResolvedPostHogRequest> {
     const { client, resolvedProjectToken } = await getConfiguredPostHogClient(projectToken, options)
 
     if (!resolvedProjectToken) {
