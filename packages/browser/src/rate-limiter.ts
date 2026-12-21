@@ -3,7 +3,7 @@ import type { PostHog } from './posthog-core'
 import { RequestResponse } from './types'
 import { createLogger } from '@posthog/browser-common/utils/logger'
 import { location } from '@posthog/browser-common/utils/globals'
-import { isArray, isNumber } from '@posthog/core'
+import { isArray, isNull, isNumber } from '@posthog/core'
 
 const logger = createLogger('[RateLimiter]')
 
@@ -11,6 +11,7 @@ const ONE_MINUTE_IN_MILLISECONDS = 60 * 1000
 const RATE_LIMIT_EVENT = '$$client_ingestion_warning'
 const DEFAULT_EVENTS_PER_SECOND = 10
 const BURST_LIMIT_MULTIPLIER = 10
+export const RATE_LIMIT_PERSIST_INTERVAL_MS = 5_000
 
 interface CaptureResponse {
     quota_limited?: string[]
@@ -20,6 +21,7 @@ export class RateLimiter {
     instance: PostHog
     serverLimits: Record<string, number> = {}
     lastEventRateLimited = false
+    private _lastPersistedAt: number | null = null
 
     constructor(instance: PostHog) {
         this.instance = instance
@@ -52,7 +54,9 @@ export class RateLimiter {
     } {
         // This is primarily to prevent runaway loops from flooding capture with millions of events for a single user.
         // It's as much for our protection as theirs.
-        const bucket = this._refilledBucket()
+        const now = new Date().getTime()
+        const stored = this.instance.persistence?.get_property(CAPTURE_RATE_LIMIT)
+        const bucket = this._refilledBucket(stored, now)
         const isRateLimited = bucket.tokens < 1
 
         if (!isRateLimited && !checkOnly) {
@@ -75,7 +79,26 @@ export class RateLimiter {
         }
 
         this.lastEventRateLimited = isRateLimited
-        this.instance.persistence?.set_property(CAPTURE_RATE_LIMIT, bucket)
+        const droppedChanged = (bucket.dropped ?? 0) !== (stored?.dropped ?? 0)
+        const belowHalfBurst = bucket.tokens <= this.captureEventsBurstLimit / 2
+        const persistIntervalElapsed =
+            !checkOnly &&
+            !isNull(this._lastPersistedAt) &&
+            (now < this._lastPersistedAt || now - this._lastPersistedAt >= RATE_LIMIT_PERSIST_INTERVAL_MS)
+        const shouldPersistNow = isRateLimited || droppedChanged || belowHalfBurst || persistIntervalElapsed
+
+        const persistence = this.instance.persistence
+        if (persistence) {
+            if (shouldPersistNow || !persistence._setDeferredProperty) {
+                persistence.set_property(CAPTURE_RATE_LIMIT, bucket)
+                this._lastPersistedAt = now
+            } else {
+                persistence._setDeferredProperty(CAPTURE_RATE_LIMIT, bucket)
+                if (isNull(this._lastPersistedAt)) {
+                    this._lastPersistedAt = now
+                }
+            }
+        }
 
         return {
             isRateLimited,
@@ -83,11 +106,17 @@ export class RateLimiter {
         }
     }
 
-    private _refilledBucket(): { tokens: number; last: number; dropped?: number } {
+    private _refilledBucket(
+        stored?: { tokens: number; last: number; dropped?: number },
+        now: number = new Date().getTime()
+    ): {
+        tokens: number
+        last: number
+        dropped?: number
+    } {
         const { captureEventsBurstLimit, captureEventsPerSecond } = this
-        const now = new Date().getTime()
-        const stored = this.instance.persistence?.get_property(CAPTURE_RATE_LIMIT)
-        const bucket = stored ? { ...stored } : { tokens: captureEventsBurstLimit, last: now }
+        const resolvedStored = stored ?? this.instance.persistence?.get_property(CAPTURE_RATE_LIMIT)
+        const bucket = resolvedStored ? { ...resolvedStored } : { tokens: captureEventsBurstLimit, last: now }
 
         bucket.tokens += (Math.max(0, now - bucket.last) / 1000) * captureEventsPerSecond
         bucket.last = Math.max(bucket.last, now)

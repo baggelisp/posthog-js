@@ -244,13 +244,13 @@ export class SessionIdManager {
     }
 
     // Refresh this tab's SESSION_ID view from storage to pick up a sibling
-    // tab's writes. With debounce enabled, pull only the SESSION_ID slot — a
-    // whole-blob flush() would clobber the sibling's SESSION_ID write before
-    // we read it. With debounce disabled, flush() is a no-op (no pending
-    // timer) so the legacy whole-blob load() is safe and picks up sibling
-    // writes.
+    // tab's writes. With debounce enabled or an unflushed deferred write
+    // pending, pull only the SESSION_ID slot — a whole-blob flush() would
+    // clobber the sibling's SESSION_ID write before we read it. Otherwise
+    // flush() is a no-op so the legacy whole-blob load() is safe and picks
+    // up sibling writes.
     private _refreshSessionIdFromStorage(): void {
-        if (this._useCrossTabRefreshHardening()) {
+        if (this._useCrossTabRefreshHardening() || this._persistence._hasPendingDeferredWrite?.()) {
             this._persistence.refreshKey(SESSION_ID)
         } else {
             this._persistence.flush()

@@ -13,7 +13,7 @@ import {
 } from '../persistence-key-policy'
 
 const PERSISTENCE_OBJECT_METHODS = new Set(['register', 'register_once'])
-const PERSISTENCE_SINGLE_KEY_METHODS = new Set(['set_property', 'unregister'])
+const PERSISTENCE_SINGLE_KEY_METHODS = new Set(['set_property', '_setDeferredProperty', 'unregister'])
 const KEY_VALUE_STORE_SINGLE_KEY_METHODS = new Set(['set', 'remove'])
 const SESSION_OBJECT_METHODS = new Set(['register_for_session'])
 const SESSION_SINGLE_KEY_METHODS = new Set(['unregister_for_session'])
@@ -827,6 +827,7 @@ const collectPostHogPersistenceMutationBoundaryIssues = (): string[] => {
         'set_event_timer',
         'remove_event_timer',
         'set_property',
+        '_setDeferredProperty',
         '_refreshKeys',
     ])
 

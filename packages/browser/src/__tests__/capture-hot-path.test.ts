@@ -1,8 +1,8 @@
 import { uuidv7 } from '@posthog/browser-common/utils/uuidv7'
 import { defaultPostHog } from './helpers/posthog-instance'
 import { PERSISTENCE_FACEBOOK_BROWSER_ID, PERSISTENCE_FACEBOOK_CLICK_ID } from '../constants'
-import { PostHogPersistence } from '../posthog-persistence'
-import { cookieStore, resetLocalStorageSupported } from '../storage'
+import { META_COOKIE_SYNC_TTL_MS, PostHogPersistence } from '../posthog-persistence'
+import { cookieStore, resetLocalStorageSupported, sessionStore } from '../storage'
 import type { CaptureResult, PostHogConfig } from '../types'
 
 // capture() runs inside click handlers, so its work adds directly to Interaction to Next Paint.
@@ -494,8 +494,9 @@ describe('capture() hot path', () => {
 
         p.posthog.capture('after the sibling reset')
 
-        expect(readEntry(p.storageKey)).not.toHaveProperty(PERSISTENCE_FACEBOOK_CLICK_ID)
         expect(p.lastEvent().$set?.$fbc).toBeUndefined()
+        p.posthog.persistence!.flush()
+        expect(readEntry(p.storageKey)).not.toHaveProperty(PERSISTENCE_FACEBOOK_CLICK_ID)
     })
 
     describe.each<PostHogConfig['persistence']>(['localStorage', 'localStorage+cookie'])(
@@ -824,6 +825,192 @@ describe('capture() hot path', () => {
 
             expect(cookieStore._parse(storageKey).distinct_id).toBe('user-3')
             expect(lastEvent().properties.distinct_id).toBe('user-3')
+        })
+
+        it('caches Meta-identifier cookie polls during capture bursts and invalidates on TTL expiry', () => {
+            vi.useFakeTimers()
+            try {
+                vi.setSystemTime(new Date('2026-01-01T00:00:00.000Z'))
+                const { posthog, lastEvent, storageKey } = setupMetaCapture({
+                    persistence: 'localStorage+cookie',
+                    persistence_save_debounce_ms: 0,
+                    capture_pageview: false,
+                    save_campaign_params: false,
+                })
+                // Warm up first-visit persistence writes before asserting steady-state burst behavior.
+                posthog.capture('warm_up')
+                vi.advanceTimersByTime(META_COOKIE_SYNC_TTL_MS)
+
+                const cookieReads = vi.spyOn(document, 'cookie', 'get')
+                for (let i = 0; i < 10; i++) {
+                    posthog.capture(`burst_${i}`)
+                }
+                expect(cookieReads).toHaveBeenCalledTimes(1)
+
+                // A sibling subdomain write is picked up once META_COOKIE_SYNC_TTL_MS elapses.
+                const sibling = { value: 'fb.1.1700000000002.subdomain', delivered: false }
+                siblingSubdomainWritesCookie(storageKey, (cookie) => (cookie[PERSISTENCE_FACEBOOK_CLICK_ID] = sibling))
+                cookieReads.mockClear()
+                vi.advanceTimersByTime(META_COOKIE_SYNC_TTL_MS)
+                posthog.capture('after_ttl')
+
+                expect(cookieReads.mock.calls.length).toBeGreaterThanOrEqual(1)
+                expect(lastEvent().$set?.$fbc).toBe(sibling.value)
+
+                // A backward clock jump invalidates the cache immediately.
+                cookieReads.mockClear()
+                posthog.capture('before_clock_back')
+                const readsBeforeClockBack = cookieReads.mock.calls.length
+                vi.setSystemTime(Date.now() - 10)
+                posthog.capture('after_clock_back')
+                expect(cookieReads.mock.calls.length).toBeGreaterThan(readsBeforeClockBack)
+
+                // A same-tab SDK cookie write bumps cookieWriteEpoch and invalidates immediately.
+                cookieReads.mockClear()
+                cookieStore._set('unrelated_sdk_cookie', '1')
+                posthog.capture('after_epoch_bump')
+                expect(cookieReads.mock.calls.length).toBeGreaterThanOrEqual(1)
+                cookieStore._remove('unrelated_sdk_cookie', false)
+            } finally {
+                vi.useRealTimers()
+            }
+        })
+
+        it('preserves a sibling tab rotated session ID during cross-tab idle refresh when a deferred rate-limit write is pending (debounce: 0)', () => {
+            vi.useFakeTimers()
+            try {
+                const start = new Date('2026-01-01T00:00:00.000Z').getTime()
+                vi.setSystemTime(start)
+                const { posthog, lastEvent, storageKey } = setupMetaCapture({
+                    persistence: 'localStorage+cookie',
+                    persistence_save_debounce_ms: 0,
+                    capture_pageview: false,
+                })
+                posthog.capture('initial')
+                posthog.persistence!.flush()
+                const originalSessionId = lastEvent().properties.$session_id
+
+                // Advance past idle threshold (35 min) and simulate a sibling tab keeping a fresher session active.
+                const later = start + 35 * 60 * 1000
+                vi.setSystemTime(later)
+                const siblingSessionId = uuidv7()
+                siblingWrites(storageKey, (entry) => {
+                    entry.$sesid = [later - 1000, siblingSessionId, later - 60_000]
+                })
+                // Prime a deferred write via healthy rate-limit decrement before sessionManager checks idle state.
+                posthog.persistence!._setDeferredProperty('$capture_rate_limit', { tokens: 998, last: later })
+                expect(posthog.persistence!._hasPendingDeferredWrite()).toBe(true)
+
+                const { sessionId } = posthog.sessionManager!.checkAndGetSessionAndWindowId(false, later)
+
+                expect(sessionId).toBe(siblingSessionId)
+                expect(sessionId).not.toBe(originalSessionId)
+                expect(readEntry(storageKey).$sesid[1]).toBe(siblingSessionId)
+                // Deferred rate-limit update stayed in memory without clobbering sibling session storage.
+                expect(posthog.persistence!.get_property('$capture_rate_limit').tokens).toBe(998)
+            } finally {
+                vi.useRealTimers()
+            }
+        })
+
+        it('clears deferred write state on load() and flushes deferred $pageleave rate-limit updates on unload', () => {
+            vi.useFakeTimers()
+            try {
+                vi.setSystemTime(new Date('2026-01-01T00:00:00.000Z'))
+                const { posthog, storageKey } = setupMetaCapture({
+                    persistence: 'localStorage+cookie',
+                    persistence_save_debounce_ms: 0,
+                    capture_pageview: false,
+                    capture_pageleave: true,
+                })
+                posthog.capture('warm_up')
+                posthog.persistence!.flush()
+
+                // load() discards deferred state so flush() is a no-op afterwards.
+                posthog.persistence!._setDeferredProperty('$capture_rate_limit', { tokens: 950, last: Date.now() })
+                expect(posthog.persistence!._hasPendingDeferredWrite()).toBe(true)
+                posthog.persistence!.load()
+                expect(posthog.persistence!._hasPendingDeferredWrite()).toBe(false)
+
+                // _handle_unload() flushes the deferred rate-limit decrement from $pageleave.
+                const tokensBeforeUnload = posthog.persistence!.get_property('$capture_rate_limit').tokens
+                posthog._handle_unload()
+                expect(readEntry(storageKey).$capture_rate_limit.tokens).toBe(tokensBeforeUnload - 1)
+            } finally {
+                vi.useRealTimers()
+            }
+        })
+
+        it('avoids synchronous localStorage writes and sessionStorage reads during steady-state healthy capture bursts', () => {
+            vi.useFakeTimers()
+            try {
+                vi.setSystemTime(new Date('2026-01-01T00:00:00.000Z'))
+                const { posthog, storageKey } = setupMetaCapture({
+                    persistence: 'localStorage+cookie',
+                    persistence_save_debounce_ms: 0,
+                    capture_pageview: false,
+                })
+                // Complete first-visit persistence writes before measuring steady-state captures.
+                posthog.capture('warm_up')
+                posthog.persistence!.flush()
+
+                const lsSetSpy = vi.spyOn(Storage.prototype, 'setItem')
+                const ssGetSpy = vi.spyOn(sessionStore, '_get')
+
+                for (let i = 0; i < 10; i++) {
+                    posthog.capture(`healthy_${i}`)
+                }
+
+                const mainLsWrites = lsSetSpy.mock.calls.filter(([key]) => key === storageKey)
+                expect(mainLsWrites).toHaveLength(0)
+                expect(ssGetSpy).not.toHaveBeenCalled()
+
+                // Deferred rate-limit state flushes to storage on pagehide / flush().
+                posthog.persistence!.flush()
+                expect(readEntry(storageKey).$capture_rate_limit.tokens).toBe(989)
+
+                // Clearing cancels deferred writes so a later flush does not resurrect removed storage.
+                posthog.persistence!.clear()
+                lsSetSpy.mockClear()
+                posthog.persistence!.flush()
+                expect(lsSetSpy.mock.calls.filter(([key]) => key === storageKey)).toHaveLength(0)
+            } finally {
+                vi.useRealTimers()
+            }
+        })
+
+        it('reuses serialized cookie payloads on write and avoids sessionStorage read-backs on sessionStore writes', () => {
+            const name = uuidv7()
+            const mainPersistence = new PostHogPersistence({
+                name,
+                persistence: 'localStorage+cookie',
+                cookie_persisted_properties: ['custom_cookie_prop'],
+            } as unknown as PostHogConfig)
+            mainPersistence.register({ distinct_id: 'user-a', custom_cookie_prop: 'v1', local_only_prop: 'local' })
+
+            const stringifySpy = vi.spyOn(JSON, 'stringify')
+            mainPersistence.register({ custom_cookie_prop: 'v2' })
+            const cookieSubsetStringifies = stringifySpy.mock.calls.filter(
+                ([arg]) =>
+                    Boolean(arg) &&
+                    typeof arg === 'object' &&
+                    'custom_cookie_prop' in arg &&
+                    !('local_only_prop' in arg)
+            )
+            // One stringify in localPlusCookieStore._set; _rememberMetaIdentifierCookieValue reuses it.
+            expect(cookieSubsetStringifies).toHaveLength(1)
+            stringifySpy.mockRestore()
+            mainPersistence.clear()
+
+            const sessionPersistence = new PostHogPersistence(
+                { name: uuidv7(), persistence: 'sessionStorage' } as PostHogConfig,
+                false,
+                false
+            )
+            const ssGetSpy = vi.spyOn(sessionStore, '_get')
+            sessionPersistence.register({ session_only_prop: 'hello' })
+            expect(ssGetSpy).not.toHaveBeenCalled()
+            sessionPersistence.clear()
         })
     })
 })

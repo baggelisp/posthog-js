@@ -1,6 +1,6 @@
 import { clearLoggerMocks, mockLogger } from './helpers/mock-logger'
 import { window } from '@posthog/browser-common/utils/globals'
-import { RateLimiter } from '../rate-limiter'
+import { RATE_LIMIT_PERSIST_INTERVAL_MS, RateLimiter } from '../rate-limiter'
 
 describe('Rate Limiter', () => {
     let rateLimiter: RateLimiter
@@ -310,6 +310,87 @@ describe('Rate Limiter', () => {
 
             expect(rateLimiter.captureEventsPerSecond).toBe(50)
             expect(rateLimiter.captureEventsBurstLimit).toBe(50)
+        })
+
+        describe('deferred persistence while bucket is healthy', () => {
+            beforeEach(() => {
+                persistedBucket = {}
+                mockPostHog.persistence = {
+                    get_property: vi.fn((key) => persistedBucket[key]),
+                    set_property: vi.fn((key, value) => {
+                        persistedBucket[key] = value
+                    }),
+                    _setDeferredProperty: vi.fn((key, value) => {
+                        persistedBucket[key] = value
+                    }),
+                }
+                rateLimiter = new RateLimiter(mockPostHog as any)
+            })
+
+            it('defers writes during startup and healthy captures', () => {
+                expect(mockPostHog.persistence.set_property).not.toHaveBeenCalled()
+                expect(mockPostHog.persistence._setDeferredProperty).toHaveBeenCalledTimes(1)
+
+                range(10).forEach(() => {
+                    expect(rateLimiter.clientRateLimitContext().isRateLimited).toBe(false)
+                })
+
+                expect(mockPostHog.persistence.set_property).not.toHaveBeenCalled()
+                expect(persistedBucket['$capture_rate_limit']).toEqual({
+                    tokens: 90,
+                    last: systemTime,
+                })
+            })
+
+            it('persists immediately once tokens drain to half the burst limit or when rate-limited', () => {
+                // 49 calls leave 51 tokens (> 50): still deferred.
+                range(49).forEach(() => rateLimiter.clientRateLimitContext())
+                expect(mockPostHog.persistence.set_property).not.toHaveBeenCalled()
+
+                // 50th call reaches 50 tokens (<= 50): persists synchronously.
+                rateLimiter.clientRateLimitContext()
+                expect(mockPostHog.persistence.set_property).toHaveBeenCalledTimes(1)
+                expect(persistedBucket['$capture_rate_limit'].tokens).toBe(50)
+            })
+
+            it('persists periodically after RATE_LIMIT_PERSIST_INTERVAL_MS elapses', () => {
+                rateLimiter.clientRateLimitContext()
+                expect(mockPostHog.persistence.set_property).not.toHaveBeenCalled()
+
+                moveTimeForward(RATE_LIMIT_PERSIST_INTERVAL_MS - 1)
+                rateLimiter.clientRateLimitContext()
+                expect(mockPostHog.persistence.set_property).not.toHaveBeenCalled()
+
+                moveTimeForward(1)
+                rateLimiter.clientRateLimitContext()
+                expect(mockPostHog.persistence.set_property).toHaveBeenCalledTimes(1)
+            })
+
+            it('persists immediately when the clock moves backwards', () => {
+                rateLimiter.clientRateLimitContext()
+                expect(mockPostHog.persistence.set_property).not.toHaveBeenCalled()
+
+                moveTimeForward(-1000)
+                rateLimiter.clientRateLimitContext()
+                expect(mockPostHog.persistence.set_property).toHaveBeenCalledTimes(1)
+            })
+
+            it('does not record _lastPersistedAt before persistence is initialized', () => {
+                const uninitPostHog = {
+                    ...mockPostHog,
+                    persistence: undefined,
+                }
+                const delayedLimiter = new RateLimiter(uninitPostHog as any)
+                moveTimeForward(RATE_LIMIT_PERSIST_INTERVAL_MS + 1000)
+
+                uninitPostHog.persistence = mockPostHog.persistence
+                mockPostHog.persistence.set_property.mockClear()
+                mockPostHog.persistence._setDeferredProperty.mockClear()
+
+                delayedLimiter.clientRateLimitContext()
+                expect(mockPostHog.persistence.set_property).not.toHaveBeenCalled()
+                expect(mockPostHog.persistence._setDeferredProperty).toHaveBeenCalledTimes(1)
+            })
         })
     })
 

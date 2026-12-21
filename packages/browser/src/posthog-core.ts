@@ -1749,12 +1749,14 @@ export class PostHog implements PostHogInterface {
         if (!this.config.request_batching) {
             if (this._shouldCapturePageleave()) {
                 this.capture(EVENT_PAGELEAVE, null, { transport: 'sendBeacon' })
+                this.persistence?.flush()
             }
             return
         }
 
         if (this._shouldCapturePageleave()) {
             this.capture(EVENT_PAGELEAVE)
+            this.persistence?.flush()
         }
 
         this.logs?.flushLogs('sendBeacon')
